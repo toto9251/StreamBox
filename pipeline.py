@@ -31,7 +31,8 @@ VOE_REFERER = "https://voe.sx/"
 
 # Abort if no progress for 30 seconds
 STALL_TIMEOUT = 30
-
+MAX_EPISODE_ATTEMPTS = 5
+RETRY_DELAY_SECONDS = 15
 KNOWN_RATIOS = [
     ("1:1", 1.0),
     ("4:3", 4 / 3),
@@ -464,17 +465,16 @@ def _run_ffmpeg_with_progress(cmd) -> int:
 
 
 def download_video(video_url: str, filepath: Path, resume: bool = True) -> int:
-    """Downloads a video. yt-dlp first (with referer), ffmpeg as fallback."""
-
+    """Downloads a video. yt-dlp first, ffmpeg as fallback."""
     print("[*] Downloading with yt-dlp (incl. referer header)...")
     cmd = [
         "yt-dlp",
         "--referer", VOE_REFERER,
         "--user-agent", Config.USER_AGENT,
         "--socket-timeout", "15",
-        "--retries", "3",
+        "--retries", "5",
+        "--fragment-retries", "5",
         "--continue" if resume else "--no-continue",
-        *([] if resume else ["--no-part"]),
         "--newline",
         "-o", str(filepath),
         video_url,
@@ -483,9 +483,9 @@ def download_video(video_url: str, filepath: Path, resume: bool = True) -> int:
     if result == 0:
         return 0
 
-    # Fallback: ffmpeg with referer header and timeout
     if ".m3u8" in video_url:
         print("[*] yt-dlp failed, trying ffmpeg with referer...")
+        tmp = filepath.with_name(f"{filepath.stem}.tmp.mp4")
         cmd = [
             "ffmpeg",
             "-user_agent", Config.USER_AGENT,
@@ -497,12 +497,21 @@ def download_video(video_url: str, filepath: Path, resume: bool = True) -> int:
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
-            "-y", str(filepath),
+            "-y", str(tmp),
         ]
         result = _run_ffmpeg_with_progress(cmd)
 
-    return result
+        if result == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, filepath)
+            return 0
 
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+    return result
 
 # ------------------------------------------------------- Download
 
@@ -622,39 +631,63 @@ def download_one_episode(page, episode_data, provider, download_dir, series_titl
 def run_download(episodes, provider, series_title, download_dir,
                  preferred_quality="1080p",
                  resume=True, skip_existing=True, notify=True,
-                 aspect_mode=ASPECT_CHECK):
-    """Downloads episodes sequentially using a persistent browser session."""
+                 aspect_mode=ASPECT_CHECK,
+                 max_attempts=MAX_EPISODE_ATTEMPTS,
+                 retry_delay=RETRY_DELAY_SECONDS):
+    """Downloads episodes sequentially and retries failed episodes."""
     Path(download_dir).mkdir(parents=True, exist_ok=True)
     user_data_dir = os.path.join(os.getcwd(), "playwright_data")
-
     start_time = time.time()
     results = {"success": 0, "failed": 0, "skipped": 0}
+    permanently_failed = []
 
     with sync_playwright() as p:
         context = build_browser_context(p, user_data_dir)
-
         if not check_login_status(context):
             print("[!] Login required. Download aborted.")
             context.close()
             return 0, len(episodes), 0
 
-        page = context.new_page()
-
         total = len(episodes)
 
         for i, ep in enumerate(episodes, 1):
-            print("\n" + "=" * 60)
-            print(
-                f"[*] Episode {i}/{total}: "
-                f"S{ep.get('season', 1):02d}E{ep.get('number', 0):02d} "
-                f"- {ep.get('title', '')}"
-            )
-            print("=" * 60)
+            result = "failed"
 
-            result = download_one_episode(
-                page, ep, provider, download_dir, series_title,
-                preferred_quality, resume, skip_existing, aspect_mode,
-            )
+            for attempt in range(1, max_attempts + 1):
+                print("\n" + "=" * 60)
+                print(
+                    f"[*] Episode {i}/{total}: "
+                    f"S{ep.get('season', 1):02d}E{ep.get('number', 0):02d} "
+                    f"- {ep.get('title', '')}"
+                )
+                if attempt > 1:
+                    print(f"[*] Retry attempt {attempt}/{max_attempts}")
+                print("=" * 60)
+
+                page = context.new_page()
+                try:
+                    result = download_one_episode(
+                        page, ep, provider, download_dir, series_title,
+                        preferred_quality, resume, skip_existing, aspect_mode,
+                    )
+                except Exception as e:
+                    print(f"[-] Unexpected error: {e}")
+                    result = "failed"
+                finally:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+
+                if result in ("success", "skipped"):
+                    break
+
+                if attempt < max_attempts:
+                    print(f"[-] Attempt {attempt}/{max_attempts} failed.")
+                    print(f"[*] Retrying in {retry_delay}s...")
+                    time.sleep(retry_delay)
+                else:
+                    print(f"[-] Episode failed after {max_attempts} attempts.")
 
             if result == "success":
                 results["success"] += 1
@@ -662,6 +695,9 @@ def run_download(episodes, provider, series_title, download_dir,
                 results["skipped"] += 1
             else:
                 results["failed"] += 1
+                permanently_failed.append(
+                    f"S{ep.get('season', 1):02d}E{ep.get('number', 0):02d} - {ep.get('title', '')}"
+                )
 
             if i < total:
                 print(f"\n[*] Continuing with episode {i + 1} in 3s...")
@@ -670,12 +706,17 @@ def run_download(episodes, provider, series_title, download_dir,
         context.close()
 
     total_time = time.time() - start_time
-
     print("\n" + "=" * 60)
     print("[*] Download complete!")
     print(f"[*] Successful: {results['success']}")
     print(f"[*] Skipped: {results['skipped']}")
     print(f"[*] Failed: {results['failed']}")
+
+    if permanently_failed:
+        print("[*] Failed episodes:")
+        for item in permanently_failed:
+            print(f"    - {item}")
+
     print(f"[*] Total time: {format_time(int(total_time))}")
     print(f"[*] Folder: {download_dir}")
     print("=" * 60)
